@@ -140,11 +140,17 @@ def _path_relays(relays_csv: str) -> list[str]:
     return [r.strip() for r in relays_csv.split(",") if r.strip()]
 
 
-def solve_schedule(conn, now_sec: int) -> dict[str, Any]:
+def solve_schedule(conn, now_sec: int,
+                   custody_guard: Optional[dict[str, Any]] = None) -> dict[str, Any]:
     """对当前全部有效预约 + 有效检修求完整可行方案。
 
     固定需求（已发布场次）只能用冻结通路；可变需求（未发布场次）可在其
     候选通路内重排。目标：所有有效场次各区通路延时之和最小。
+
+    custody_guard：离线分控托管期间主控拟排须绕行的资源范围
+    （zones/relays/paths/xtalk_groups）。已发布冻结的托管通路不从候选剔除——
+    它在发布时合法，仍须按原接线单办理（真到交接窗口由交接接口按托管占用
+    挡住并返回 custody 阻碍）。
 
     返回:
       {"feasible": bool,
@@ -153,6 +159,20 @@ def solve_schedule(conn, now_sec: int) -> dict[str, Any]:
        "total_delay_ms": int,
        "blockers": [...]}      # 不可行时的逐需求约束明细
     """
+    custody_guard = custody_guard or {}
+    guard_zones = set(custody_guard.get("zones", ()))
+    guard_relays = set(custody_guard.get("relays", ()))
+    guard_paths = set(custody_guard.get("paths", ()))
+    guard_groups = set(custody_guard.get("xtalk_groups", ()))
+
+    def touches_custody(cand: dict, zone_id: str) -> bool:
+        if zone_id in guard_zones or cand["path_id"] in guard_paths:
+            return True
+        if set(cand["relays"]) & guard_relays:
+            return True
+        if set(cand["xtalk_groups"]) & guard_groups:
+            return True
+        return False
     sessions = [dict(r) for r in all_rows(
         conn, "SELECT * FROM sessions WHERE status IN (?,?) ORDER BY id",
         ACTIVE_SESSION_STATUSES)]
@@ -246,7 +266,9 @@ def solve_schedule(conn, now_sec: int) -> dict[str, Any]:
         return out
 
     # 固定需求的候选被限制为冻结通路；冻结通路若已不在候选表（拓扑被删），
-    # 则该需求无候选，求解失败并给出明细
+    # 则该需求无候选，求解失败并给出明细。未发布需求先剔除托管候选——
+    # 托管期间主控只能使用托管范围之外的资源（展区/中继/通路/串音组任一命中
+    # 即绕行），有替代通路时仍可办理
     domains: list[list[dict[str, Any]]] = []
     for req in reqs:
         if req["fixed"]:
@@ -254,7 +276,8 @@ def solve_schedule(conn, now_sec: int) -> dict[str, Any]:
                       if c["path_id"] == req["frozen_path_id"]]
             domains.append(frozen)
         else:
-            domains.append(req["candidates"])
+            domains.append([c for c in req["candidates"]
+                            if not touches_custody(c, req["zone_id"])])
 
     # MRV 顺序：固定需求优先（最先落子），其余按候选数升序
     order = sorted(range(len(reqs)),
@@ -435,7 +458,7 @@ class SchedulingService:
 
     def _replan_and_store(self, now_sec: int) -> dict[str, Any]:
         """重算全部有效预约，并把方案写回未发布场次的拟用通路。"""
-        solution = solve_schedule(self.conn, now_sec)
+        solution = solve_schedule(self.conn, now_sec, self._custody_guard())
         if not solution["feasible"]:
             return solution
         for a in solution["assignments"]:
@@ -446,6 +469,24 @@ class SchedulingService:
                 "WHERE session_id=? AND zone_id=?",
                 (a["path_id"], a["session_id"], a["zone_id"]))
         return solution
+
+    def _custody_guard(self) -> dict[str, Any]:
+        """当前有效托管的资源范围（主控排程须绕行；冻结单除外）。"""
+        provider = getattr(self.audio, "custody_guard_provider", None)
+        if provider is None:
+            return {}
+        guard = provider()
+        return guard or {}
+
+    def _custody_guard_ctx_kwargs(self) -> dict[str, Any]:
+        guard = self._custody_guard()
+        if not guard:
+            return {}
+        return {"custody_id": guard["custody_id"],
+                "custody_zone_ids": set(guard["zones"]),
+                "custody_relays": set(guard["relays"]),
+                "custody_paths": set(guard["paths"]),
+                "custody_xtalk_groups": set(guard["xtalk_groups"])}
 
     # ------------------------------------------------------------- 场次预约
     def create_session(self, body: dict) -> dict:
@@ -885,7 +926,10 @@ class SchedulingService:
         for line in lines:
             zid, src, frozen_path = (line["zone_id"], line["source_id"],
                                      line["path_id"])
-            ctx = PlanContext(self.conn, src, zid, participants=set())
+            # 托管护栏随交接生效：冻结通路若落入托管范围，按 custody 阻碍挡下，
+            # 发布过的场次仍须按原接线单办理（不换路），托管归还后可用同号重试
+            ctx = PlanContext(self.conn, src, zid, participants=set(),
+                              **self._custody_guard_ctx_kwargs())
             plan = plan_zone(ctx)
             # 判定对象是“冻结通路本身”当前是否可行，而不是规划器择优出的
             # 另一条通路：冻结单即使不是当前最低延时也必须照单执行

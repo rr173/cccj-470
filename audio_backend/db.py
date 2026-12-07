@@ -163,6 +163,11 @@ def connect(db_path: str) -> sqlite3.Connection:
 
 def init_db(conn: sqlite3.Connection) -> None:
     conn.executescript(SCHEMA)
+    # 离线分控托管：绑定归属的托管单（主控本地接线为 NULL；分控期间产生、
+    # 随交还记录导入主控的绑定带其托管编号）。老库平滑升级，用 ALTER 补列。
+    cols = {r["name"] for r in conn.execute("PRAGMA table_info(bindings)").fetchall()}
+    if "custody_id" not in cols:
+        conn.execute("ALTER TABLE bindings ADD COLUMN custody_id TEXT")
     conn.commit()
 
 

@@ -35,7 +35,10 @@ OCCUPYING_STATUSES = (
 BLOCKER_OCCUPIED = "occupied"
 BLOCKER_CONFIRM_UNKNOWN = "confirm_unknown"
 BLOCKER_DELAY = "delay"
-_BLOCKER_RANK = {BLOCKER_DELAY: 3, BLOCKER_CONFIRM_UNKNOWN: 2, BLOCKER_OCCUPIED: 1}
+# 托管占用：资源已授权给某分控托管，主控侧任何接线/插播/交接都不得使用
+BLOCKER_CUSTODY = "custody"
+_BLOCKER_RANK = {BLOCKER_DELAY: 3, BLOCKER_CONFIRM_UNKNOWN: 2,
+                 BLOCKER_CUSTODY: 2, BLOCKER_OCCUPIED: 1}
 
 
 @dataclass
@@ -50,6 +53,12 @@ class PlanContext:
     current_interruption_id: str | None = None     # 本次请求所属插播（普通接线为 None）
     releasing_binding_ids: set[str] = field(default_factory=set)
     # 复位流程中已下发 release/静音、确认前仍占位但确定先于 restore 让位的绑定
+    # 离线分控托管护栏（主控侧）：命中任一集合的资源视为已授权分控，按不空处理
+    custody_zone_ids: set[str] = field(default_factory=set)
+    custody_relays: set[str] = field(default_factory=set)
+    custody_paths: set[str] = field(default_factory=set)
+    custody_xtalk_groups: set[str] = field(default_factory=set)
+    custody_id: str | None = None                  # 占用这些资源的托管单（错误明细用）
 
 
 @dataclass
@@ -176,6 +185,30 @@ def evaluate_candidate(ctx: PlanContext, path_row: sqlite3.Row) -> Candidate:
     if zone and path_row["delay_ms"] > zone["delay_limit_ms"]:
         add_blocker(BLOCKER_DELAY, delay_ms=path_row["delay_ms"],
                     limit_ms=zone["delay_limit_ms"])
+
+    # 1.5) 离线分控托管护栏：授权后资源即留给分控，即使授权未送达/分控离线也不空出。
+    #      主控普通接线、插播、场次交接命中托管资源一律按占用阻断（可行替代通路仍可办）
+    if ctx.custody_id and (
+            ctx.zone_id in ctx.custody_zone_ids
+            or path_id in ctx.custody_paths
+            or any(r in ctx.custody_relays for r in relays)
+            or any(g[0] in ctx.custody_xtalk_groups
+                   for g in _xtalk_guards_for(conn, relays, path_id, ctx.zone_id))):
+        touched = []
+        if ctx.zone_id in ctx.custody_zone_ids:
+            touched.append({"resource": "amp", "zone_id": ctx.zone_id})
+        if path_id in ctx.custody_paths:
+            touched.append({"resource": "path", "path_id": path_id})
+        for r in relays:
+            if r in ctx.custody_relays:
+                touched.append({"resource": "relay", "relay_id": r})
+        for g in _xtalk_guards_for(conn, relays, path_id, ctx.zone_id):
+            if g[0] in ctx.custody_xtalk_groups:
+                touched.append({"resource": "xtalk", "group_id": g[0],
+                                "member": f"{g[1]}:{g[2]}"})
+        add_blocker(BLOCKER_CUSTODY, custody_id=ctx.custody_id, touched=touched,
+                    detail=f"资源已授权分控托管 {ctx.custody_id}，托管期内主控不得使用；"
+                           f"如有不经过托管范围的替代通路仍可办理")
 
     # 2) 多语音源准入
     allowed = one(

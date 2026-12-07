@@ -64,10 +64,66 @@ class AudioService:
         self.lock = threading.RLock()        # 串行化所有写操作
         self.mock = MockConfig()
         self.cmd_timeout_ms = 500
+        # 托管护栏提供者（由 custody 域注入）：返回
+        # {"custody_id","zones","relays","paths","xtalk_groups"} 或 None（无托管）。
+        # 主控据此把已授权分控的资源按不空处理；分控角色不注入（另有显式范围校验）。
+        self.custody_guard_provider: Optional[object] = None
+
+    def _custody_guard(self) -> Optional[dict]:
+        provider = self.custody_guard_provider
+        if provider is None:
+            return None
+        guard = provider()
+        if not guard:
+            return None
+        return guard
+
+    def _guarded_ctx(self, source_id: str, zone_id: str,
+                     participants: Optional[set] = None, **kw):
+        """构造带托管护栏的规划上下文（无托管时退化为普通上下文）。"""
+        ctx = PlanContext(self.conn, source_id, zone_id,
+                          participants if participants is not None else set(), **kw)
+        guard = self._custody_guard()
+        if guard:
+            ctx.custody_id = guard["custody_id"]
+            ctx.custody_zone_ids = set(guard["zones"])
+            ctx.custody_relays = set(guard["relays"])
+            ctx.custody_paths = set(guard["paths"])
+            ctx.custody_xtalk_groups = set(guard["xtalk_groups"])
+        return ctx
+
+    def _guard_topology_change(self, *, zones: tuple = (), relays: tuple = (),
+                               paths: tuple = (), xtalk_groups: tuple = (),
+                               zone_source: Optional[tuple] = None) -> None:
+        """托管期间主控只能变更“不会影响托管范围”的拓扑和准入。
+
+        命中任一在托管范围内的展区/中继/通路/串音组（或给托管展区改准入），
+        即 409 custody_resource_locked；范围之外的登记照常办理。
+        """
+        guard = self._custody_guard()
+        if not guard:
+            return
+        cid = guard["custody_id"]
+        if any(z in guard["zones"] for z in zones):
+            raise Conflict({"error": "custody_resource_locked", "custody_id": cid,
+                            "detail": "托管期间不得变更托管展区（含其准入）"})
+        if any(r in guard["relays"] for r in relays):
+            raise Conflict({"error": "custody_resource_locked", "custody_id": cid,
+                            "detail": "托管期间不得变更托管中继"})
+        if any(p in guard["paths"] for p in paths):
+            raise Conflict({"error": "custody_resource_locked", "custody_id": cid,
+                            "detail": "托管期间不得变更托管通路"})
+        if any(g in guard["xtalk_groups"] for g in xtalk_groups):
+            raise Conflict({"error": "custody_resource_locked", "custody_id": cid,
+                            "detail": "托管期间不得变更托管串音互斥组"})
+        if zone_source and zone_source[0] in guard["zones"]:
+            raise Conflict({"error": "custody_resource_locked", "custody_id": cid,
+                            "detail": "托管期间不得变更托管展区的音源准入"})
 
     # ------------------------------------------------------------------ 登记
     def register_zone(self, zone_id: str, name: str, delay_limit_ms: int) -> dict:
         with self.lock:
+            self._guard_topology_change(zones=(zone_id,))
             if one(self.conn, "SELECT 1 FROM zones WHERE id=?", (zone_id,)):
                 raise Conflict(f"展区 {zone_id} 已存在")
             self.conn.execute(
@@ -79,6 +135,7 @@ class AudioService:
 
     def register_relay(self, relay_id: str, name: str) -> dict:
         with self.lock:
+            self._guard_topology_change(relays=(relay_id,))
             if one(self.conn, "SELECT 1 FROM relays WHERE id=?", (relay_id,)):
                 raise Conflict(f"中继 {relay_id} 已存在")
             self.conn.execute(
@@ -91,11 +148,31 @@ class AudioService:
     def register_xtalk_group(self, group_id: str, name: str,
                              members: list[dict]) -> dict:
         with self.lock:
+            self._guard_topology_change(xtalk_groups=(group_id,))
+            guard = self._custody_guard()
+            if guard:
+                # 新组即便编号不在范围，只要成员触及托管资源，就会改变托管资源的
+                # 串音约束，同样禁止
+                for m in members:
+                    if m["member_type"] not in ("relay", "path", "zone"):
+                        raise BadRequest("member_type 只能是 relay/path/zone")
+                    hit = (m["member_type"] == "relay"
+                           and m["member_id"] in guard["relays"]) \
+                        or (m["member_type"] == "path"
+                            and m["member_id"] in guard["paths"]) \
+                        or (m["member_type"] == "zone"
+                            and m["member_id"] in guard["zones"])
+                    if hit:
+                        raise Conflict({
+                            "error": "custody_resource_locked",
+                            "custody_id": guard["custody_id"],
+                            "detail": "托管期间不得新增涉及托管资源的串音互斥组"})
+            else:
+                for m in members:
+                    if m["member_type"] not in ("relay", "path", "zone"):
+                        raise BadRequest("member_type 只能是 relay/path/zone")
             if one(self.conn, "SELECT 1 FROM xtalk_groups WHERE id=?", (group_id,)):
                 raise Conflict(f"串音组 {group_id} 已存在")
-            for m in members:
-                if m["member_type"] not in ("relay", "path", "zone"):
-                    raise BadRequest("member_type 只能是 relay/path/zone")
             self.conn.execute(
                 "INSERT INTO xtalk_groups(id,name,created_at) VALUES(?,?,?)",
                 (group_id, name, time.time()))
@@ -141,6 +218,7 @@ class AudioService:
 
     def allow_zone_source(self, zone_id: str, source_id: str) -> dict:
         with self.lock:
+            self._guard_topology_change(zone_source=(zone_id, source_id))
             self.conn.execute(
                 "INSERT OR IGNORE INTO zone_sources(zone_id,source_id) VALUES(?,?)",
                 (zone_id, source_id))
@@ -150,6 +228,9 @@ class AudioService:
     def register_path(self, path_id: str, src_node: str, dst_node: str,
                       delay_ms: int, relays: list[str]) -> dict:
         with self.lock:
+            self._guard_topology_change(
+                paths=(path_id,), relays=tuple(relays),
+                zones=(dst_node[5:],) if dst_node.startswith("zone:") else ())
             if one(self.conn, "SELECT 1 FROM paths WHERE id=?", (path_id,)):
                 raise Conflict(f"通路 {path_id} 已存在")
             if not dst_node.startswith("zone:"):
@@ -320,7 +401,7 @@ class AudioService:
     # ---------------------------------------------------------- 普通讲解接线
     def connect_normal(self, zone_id: str, source_id: str) -> dict:
         with self.lock:
-            ctx = PlanContext(self.conn, source_id, zone_id, participants=set())
+            ctx = self._guarded_ctx(source_id, zone_id)
             result = plan_zone(ctx)
             if not result["feasible"]:
                 add_event(self.conn, "connect.blocked",
@@ -346,7 +427,7 @@ class AudioService:
     def probe_plan(self, zone_id: str, source_id: str) -> dict:
         """只规划不下发（dry-run），用于演示阻碍分类。"""
         with self.lock:
-            ctx = PlanContext(self.conn, source_id, zone_id, participants=set())
+            ctx = self._guarded_ctx(source_id, zone_id)
             return plan_zone(ctx)
 
     # --------------------------------------------------------------- 插播
@@ -369,9 +450,11 @@ class AudioService:
             for zid in zone_ids:
                 # 多插播互斥下沉到规划器：按目标区功放“当前占用绑定”判定，
                 # 已结束/失败的插播不构成覆盖，确认未知给出 confirm_unknown 分类
-                ctx = PlanContext(self.conn, source_id, zid, participants,
-                                  reserved_relays, reserved_paths,
-                                  current_interruption_id=interruption_id)
+                ctx = self._guarded_ctx(
+                    source_id, zid, participants,
+                    reserved_relays=reserved_relays,
+                    reserved_paths=reserved_paths,
+                    current_interruption_id=interruption_id)
                 result = plan_zone(ctx)
                 if not result["feasible"]:
                     self.conn.execute(
@@ -470,10 +553,11 @@ class AudioService:
                     silence.append({"zone_id": zid, "reason": "no_active_guide",
                                     "detail": "原讲解已退出或迁走，保持静音，不恢复旧状态"})
                     continue
-                ctx = PlanContext(self.conn, g["source_id"], zid,
-                                  participants={zid},
-                                  current_interruption_id=interruption_id,
-                                  releasing_binding_ids=set(releasing_ids))
+                ctx = self._guarded_ctx(
+                    g["source_id"], zid,
+                    participants={zid},
+                    current_interruption_id=interruption_id,
+                    releasing_binding_ids=set(releasing_ids))
                 result = plan_zone(ctx)
                 if not result["feasible"]:
                     silence.append({"zone_id": zid, "reason": result["top_blocker"],
@@ -519,6 +603,8 @@ class AudioService:
         bid = b["id"]
         if b["status"] == BINDING_MUTING:
             return {"binding_id": bid, "note": "该路静音尚未完成，维持 MUTING 占用"}
+        # FAILED（含静音/拆线曾被 NACK）：静音失败不能当成已静音，允许重新下发
+        # 静音/拆线继续处理；新命令仍按命令身份等确认，确认前该路不空
         path = one(self.conn, "SELECT * FROM paths WHERE id=?", (b["path_id"],))
         relays = [r for r in (path["relays_csv"] if path else "").split(",") if r]
         steps, prev = [], None
@@ -546,9 +632,13 @@ class AudioService:
             b = one(self.conn, "SELECT * FROM bindings WHERE id=?", (binding_id,))
             if not b:
                 raise NotFound(f"绑定 {binding_id} 不存在")
-            if b["status"] in (BINDING_RELEASED, BINDING_FAILED):
+            if b["status"] == BINDING_RELEASED:
                 return {"binding_id": binding_id, "status": b["status"],
                         "note": "已是终态"}
+            if b["status"] == BINDING_FAILED:
+                # 失败绑定可能因静音 NACK 留在现场：静音失败不等于已静音，
+                # 重新下发静音/拆线，由新的命令回执驱动到 RELEASED
+                return self._release_binding(b, reason="manual-retry-after-failure")
             return self._release_binding(b, reason="manual")
 
     # ------------------------------------------------------------- 设备回执
@@ -650,10 +740,16 @@ class AudioService:
 
     def _recompute_binding(self, binding_id: str) -> None:
         b = one(self.conn, "SELECT * FROM bindings WHERE id=?", (binding_id,))
-        if not b or b["status"] in TERMINAL_BINDING:
+        if not b:
+            return
+        # RELEASED 是绝对终态。FAILED 绑定在重新下发拆线前维持失败态（不再被
+        # 普通回执反复重判）；一旦 _release_binding 把它置回 MUTING，就由下面
+        # 的 MUTING 分支驱动到 RELEASED（静音失败不能当成已静音，须靠新确认收敛）。
+        if b["status"] in (BINDING_RELEASED, BINDING_FAILED):
             return
         cmds = all_rows(self.conn,
-                        "SELECT * FROM commands WHERE binding_id=? ORDER BY created_at",
+                        "SELECT rowid AS rid, * FROM commands "
+                        "WHERE binding_id=? ORDER BY rowid",
                         (binding_id,))
         selects = [c for c in cmds if c["stage"] == "source_select"]
         mutes = [c for c in cmds if c["stage"] == "mute"]
@@ -662,13 +758,23 @@ class AudioService:
         # 拆线流程：绑定已进入 MUTING（静音/拆线命令已发出，确认前该路不空）。
         # 注意：此时历史 source_select 命令仍在表里，绝不能因迟到 select ACK 翻回 ACTIVE
         if b["status"] == BINDING_MUTING:
-            if any(c["status"] == CMD_NACKED for c in cmds):
-                self._set(binding_id, BINDING_FAILED, "拆线命令被 NACK，需人工处理")
+            # 只评估“最近一次拆线尝试”（最近一条 mute 及其后命令）。静音失败后
+            # 重新拆线会留下历史 NACK 命令，不能让旧 NACK 把新一轮尝试立即判死
+            if mutes:
+                latest_mute = max(mutes, key=lambda c: c["rid"])
+                attempt = [c for c in cmds if c["rid"] >= latest_mute["rid"]]
+                attempt_mutes = [c for c in attempt if c["stage"] == "mute"]
+            else:
+                attempt, attempt_mutes = cmds, mutes
+            if any(c["status"] == CMD_NACKED for c in attempt):
+                self._set(binding_id, BINDING_FAILED,
+                          "本轮拆线命令被 NACK（静音失败不等于已静音），需重新拆线")
                 return
-            if mutes and all(c["status"] == CMD_CONFIRMED for c in mutes):
+            if attempt_mutes and all(c["status"] == CMD_CONFIRMED
+                                     for c in attempt_mutes):
                 self._set(binding_id, BINDING_RELEASED, "静音/拆线确认完成，资源释放")
                 return
-            if any(c["status"] == CMD_TIMED_OUT for c in mutes):
+            if any(c["status"] == CMD_TIMED_OUT for c in attempt_mutes):
                 self._set(binding_id, BINDING_MUTING, "静音确认超时，路仍不空")
                 return
             # 尚有 PENDING 静音/拆线命令，维持 MUTING 占用

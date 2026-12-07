@@ -20,8 +20,12 @@ python3 -I scheduling_demo.py
 # 服务结算综合示例（观测更正转移应计、更正前结算行处理、回执/追回、重启续查、并发）
 python3 -I billing_demo.py
 
-# 单独启动 HTTP 服务
-python3 -I app.py --host 127.0.0.1 --port 8080 --db pa.db
+# 离线分控托管双服务示例（主控授权 → 断网分控接线 → 带放音绑定交还，含双端重启）
+python3 -I custody_demo.py
+
+# 单独启动 HTTP 服务（--role master 主控；--role sub 分控，各自独立 SQLite 库）
+python3 -I app.py --host 127.0.0.1 --port 8080 --db pa.db --role master
+python3 -I app.py --host 127.0.0.1 --port 8090 --db sub.db --role sub
 # 对已运行的服务跑演示（会先清空库）
 python3 -I demo.py --url http://127.0.0.1:8080
 python3 -I scheduling_demo.py --url http://127.0.0.1:8080
@@ -436,3 +440,139 @@ python3 -I billing_demo.py --url http://127.0.0.1:8080
 异源冲突区不计费、8+4 线程并发提交去重、走既有接线/拆线完成现场清场后财务金额
 不变、**杀进程并用同一 SQLite 文件重启后
 续查并完成回执**，最终各服务商 `最新应计 == 已成功结算净额`、再出单零新行。
+
+---
+
+# 离线分控托管（开放日易断网展区的分控自治与归还）
+
+开放日部分展区容易断网。网络可用时，主控把一组**已登记接线通路**临时授权给
+某个分控；断网后分控用自己的服务与 SQLite 库继续给这些展区接线、拆线、处理
+模拟设备回执；网络恢复后主控零命令接管现场。所有跨服务传递都是自洽的 JSON
+文件（授权文档 / 交还记录，带 canonical SHA-256 摘要），**服务之间无需在线
+互访**，按可信场务 + 可信分控建模。可复跑示例为 `python3 -I custody_demo.py`
+（自动起主控、分控两个进程、两个独立库，中途各杀进程重启一次）。
+
+## 角色与启动
+
+| 角色 | 启动 | 库 | 能做什么 |
+| --- | --- | --- | --- |
+| 主控 `--role master`（默认） | `app.py --role master` | master.db | 登记/接线/插播/排程/结算 + 托管授权与接收交还 |
+| 分控 `--role sub` | `app.py --role sub` | sub.db（独立） | 导入授权、托管期接线/拆线/回执、封存交还 |
+
+分控库只通过授权文档获得拓扑，不含任何主控专属接口（`/sessions`、`/contracts`、
+`/zones` 登记、`/interruptions` 等在分控上一律 404）；主控也没有 `/sub/*` 路由。
+
+## 托管范围与授权前提
+
+办理托管提供 **分控编号 `sub_id`、办理编号 `custody_id`、一组已登记通路
+`paths`**。范围自动展开（见 `custody.compute_scope`）：
+
+- 这些通路本身、通路终点**展区功放**、沿途全部**中继**；
+- 与通路、展区或中继关联的**串音互斥组整组**（含组内范围外成员）。
+
+只有同时满足下列条件主控才授权（任一不满足整笔 409，原数据不变）：
+
+1. 范围内设备已**空闲**：无 ACTIVE/PENDING/MUTING/CONFIRM_UNKNOWN 绑定
+   （`custody_resources_busy`，确认未知按不空处理）；
+2. 范围内**没有未决设备命令**：无 PENDING/TIMED_OUT 命令，超时视为确认未知
+   （`custody_commands_pending`）；
+3. 与其他**未归还**托管互不重叠（`custody_overlap`，明细到资源）；
+4. 同一分控同一时刻只接一份（`sub_controller_busy`）。
+
+**授权即预留**：授权落库后这些资源就留给该分控，即使授权文档还没送到、分控
+一直离线。主控侧的普通接线、插播及复位、场次现场交接只能用托管范围之外的
+资源——规划器新增 `custody` 阻碍（与延时/确认未知/占用并列），**有可行替代
+通路时仍可办理**（自动绕行）；排程求解器对未发布场次剔除一切命中托管资源的
+候选，已发布冻结单不改路、到交接窗口才被 `custody` 挡住。主控只能变更不影响
+托管范围的拓扑与准入（`custody_resource_locked`）。**场次预约与结算仍在主控
+办理。**
+
+## 分控托管期（断网自治）
+
+分控导入授权后（`IMPORTED`），只能对**本单通路**办理普通接线、拆线与按命令
+身份的回执，沿用既有的音源准入、延时、占用、串音与设备确认规则（复用同一套
+`planner` 与绑定/命令状态机）；越界即 `custody_out_of_scope`。回执按命令身份
+处理，超时视为确认未知。每份托管有独立身份，一分控同时刻只接一份。
+
+## 封存与交还（静音失败不能当成已静音）
+
+分控申请交还前先**封存**（`SEALED`），前提：
+
+- 所有相关设备命令都有**确定结果**（仅 CONFIRMED/NACKED；PENDING/TIMED_OUT
+  会被 `handback_not_ready` 挡下并逐项说明 `command_undecided`）；
+- 现场只留下**确认在放音**（ACTIVE）或**确认空闲**（RELEASED / 干净 FAILED）
+  的资源；PENDING/MUTING/CONFIRM_UNKNOWN 一律 `binding_not_settled`；
+- 拆线/静音曾被 NACK 的 FAILED 绑定报 `teardown_not_confirmed`——**静音失败
+  不能当成已静音**，分控必须重新下发拆线并取得确认后才能封存。
+
+封存后分控即停止对这份托管发出任何设备动作。主控接收时验证记录完整且匹配
+当前托管（身份、`auth_hash`、范围、命令终态、编号无碰撞），通过后在**同一
+事务、零条设备命令**内一次接管全部绑定（含已拆线）、命令及结果与审计事件；
+正在放音的绑定此后按现有占用处理，**原绑定编号可直接
+`/bindings/{id}/release` 收线**。校验失败（`handback_invalid` /
+`custody_content_conflict`）则不接管，**主控仍保留托管占用**。
+
+## 幂等、重启与重送
+
+四类操作各有按托管单隔离的幂等台账：`authorize / import / seal / handback`。
+相同办理重放取**原结果**；同一身份内容冲突即拒绝（`custody_param_mismatch` /
+`custody_content_conflict` / `custody_topology_conflict`）。旧授权或旧交还
+重送只能查回原结果，不能改变后续托管和接线。全部状态在 SQLite 中，双端
+杀进程重启后授权、封存、现场绑定/命令状态均可继续核对。
+
+## HTTP 接口（JSON；主控 `/custodies/*`，分控 `/sub/*`）
+
+```bash
+# ---- 主控：授权（custody_id 也接受 id / biz_id / idempotency_key）----
+curl -s -X POST http://127.0.0.1:8080/custodies/authorize -H 'Content-Type: application/json' -d '{
+  "custody_id": "CUST-1", "sub_id": "SUB-1",
+  "paths": ["PA_Z1", "PA_Z2", "PB_Z2", "PC_Z3"]}'
+# -> status=AUTHORIZED，返回 scope（zones/relays/paths/xtalk_groups）、
+#    auth_hash 与自洽 authorization 授权文档（含分控所需拓扑/准入/讲解归属）
+curl -s http://127.0.0.1:8080/custodies                # 托管单列表
+curl -s http://127.0.0.1:8080/custodies/CUST-1         # 单详情（含授权/交还原文）
+
+# ---- 场务把 authorization 转交给分控（离线可用文件中转）----
+curl -s -X POST http://127.0.0.1:8090/sub/custodies/import -H 'Content-Type: application/json' \
+  -d '{"authorization": { ...授权文档... }}'
+curl -s http://127.0.0.1:8090/sub/custody/active       # 当前生效托管
+
+# ---- 分控：托管期接线 / 拆线 / 模拟设备回执（仅本单范围）----
+curl -s -X POST http://127.0.0.1:8090/sub/zones/Z1/connect -H 'Content-Type: application/json' -d '{"source_id":"SA"}'
+curl -s -X POST http://127.0.0.1:8090/sub/bindings/<bind_id>/release
+curl -s -X POST http://127.0.0.1:8090/sub/commands/<cmd_id>/receipt -H 'Content-Type: application/json' -d '{"ack":true}'
+
+# ---- 分控：封存并取回交还记录 ----
+curl -s -X POST http://127.0.0.1:8090/sub/custodies/seal-handback -H 'Content-Type: application/json' -d '{"custody_id":"CUST-1"}'
+curl -s http://127.0.0.1:8090/sub/custodies/CUST-1/handback   # 查回 handback（含 handback_hash）
+
+# ---- 场务把 handback 转交主控，主控零命令接管 ----
+curl -s -X POST http://127.0.0.1:8080/custodies/receive-handback -H 'Content-Type: application/json' \
+  -d '{"handback": { ...交还记录... }}'
+# -> status=RETURNED，imported.device_commands_issued=0，active_bindings 可按原编号收线
+```
+
+模拟设备开关两端一致：`POST /mock/config {auto_ack,delay_ms}`、
+`/mock/lost/{cmd}`（确认永久丢失）、`/mock/nack/{cmd}`（下次回执 NACK）、
+`POST /commands/sweep-timeouts`（超时扫描，资源不释放）。
+
+错误码：400 缺字段/参数非法、404 不存在或路由不属本角色、409 业务冲突
+（`custody_resources_busy` / `custody_commands_pending` / `custody_overlap` /
+`sub_controller_busy` / `custody_param_mismatch` / `custody_content_conflict` /
+`custody_topology_conflict` / `custody_resource_locked` / `custody_out_of_scope` /
+`no_active_custody` / `handback_not_ready` / `handback_invalid`，规划器阻碍
+新增 `custody`）。
+
+## 可复跑示例 `custody_demo.py`（72 项断言）
+
+```bash
+python3 -I custody_demo.py
+```
+
+覆盖：授权四前提（含确认未知不空、FAILED 回滚命令未决）与同号重放/改参拒绝、
+**授权即预留且分控离线也生效**、主控接线/插播/复位/交接的 custody 护栏与
+替代通路绕行、拓扑准入受限而预约/结算照常、分控拓扑冲突拒绝与导入幂等、
+断网同源扇出/异源串音/拆线确认链、超时确认未知与**静音 NACK 后重拆收敛**、
+封存受阻原因与封存后停手、双端重启持久化、**摘要不符/内容不完整拒绝且占用
+保留**、零命令接管后放音绑定按原编号收线且全部历史保留、旧单据重送不改现状、
+归还后同一分控以全新身份再接一单。
