@@ -12,6 +12,7 @@ import os
 import re
 import sys
 import threading
+import urllib.parse
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
 
 # -I 隔离模式下脚本目录不会自动进 sys.path，这里显式加入以便导入本地模块
@@ -19,13 +20,17 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 
 from db import connect, init_db
 from service import AudioService, BadRequest, Conflict, NotFound
+from billing import BillingService, init_billing_db
 
 
 class App:
     def __init__(self, db_path: str) -> None:
         self.conn = connect(db_path)
         init_db(self.conn)
+        init_billing_db(self.conn)
         self.service = AudioService(self.conn)
+        # 结算与接线共用同一把 RLock：更正/出单/回执与现场写操作全局串行化
+        self.billing = BillingService(self.conn, self.service.lock)
         self.stop_event = threading.Event()
         self.worker = threading.Thread(
             target=self.service.auto_ack_loop, args=(self.stop_event,),
@@ -57,13 +62,19 @@ def build_app(db_path: str) -> App:
     # ---------------------------------------------------------- 登记类
     @r("POST", r"/admin/reset")
     def admin_reset(body, **_):
-        app.conn.executescript(
-            "DELETE FROM events;DELETE FROM commands;DELETE FROM bindings;"
-            "DELETE FROM interruption_zones;DELETE FROM interruptions;"
-            "DELETE FROM xtalk_members;DELETE FROM xtalk_groups;DELETE FROM paths;"
-            "DELETE FROM zone_sources;DELETE FROM guides;DELETE FROM sources;"
-            "DELETE FROM relays;DELETE FROM zones;")
-        app.conn.commit()
+        # 结算表有指向 sources/zones 的外键，必须先于音频表删除；
+        # 与所有业务写操作共用锁，避免清库与后台模拟回执/并发请求交错
+        with app.service.lock:
+            app.conn.executescript(
+                "DELETE FROM settlement_lines;DELETE FROM settlement_statements;"
+                "DELETE FROM idem_ops;DELETE FROM observation_revisions;"
+                "DELETE FROM observation_reports;DELETE FROM contracts;"
+                "DELETE FROM events;DELETE FROM commands;DELETE FROM bindings;"
+                "DELETE FROM interruption_zones;DELETE FROM interruptions;"
+                "DELETE FROM xtalk_members;DELETE FROM xtalk_groups;DELETE FROM paths;"
+                "DELETE FROM zone_sources;DELETE FROM guides;DELETE FROM sources;"
+                "DELETE FROM relays;DELETE FROM zones;")
+            app.conn.commit()
         return {"reset": True}
 
     @r("POST", r"/zones")
@@ -151,6 +162,76 @@ def build_app(db_path: str) -> App:
     def mock_config(body, **_):
         return s.mock_configure(body.get("auto_ack"), body.get("delay_ms"))
 
+    # ===================================================== 服务结算
+    b = app.billing
+
+    # ------------------------------------------------- 合同（条款固定）
+    @r("POST", r"/contracts")
+    def billing_register_contract(body, **_):
+        return b.register_contract(body)
+
+    @r("GET", r"/contracts")
+    def billing_list_contracts(body, query=None, **_):
+        return b.list_contracts((query or {}).get("provider"))
+
+    @r("GET", r"/contracts/(?P<contract_id>[^/]+)/accrual")
+    def billing_contract_accrual(body, contract_id, **_):
+        return b.contract_accrual(contract_id)
+
+    # ------------------------------------------------- 现场观测报告
+    @r("POST", r"/observations")
+    def billing_submit_observation(body, **_):
+        return b.submit_observation(body)
+
+    @r("POST", r"/observations/(?P<report_id>[^/]+)/correct")
+    def billing_correct_observation(body, report_id, **_):
+        return b.correct_observation(report_id, body)
+
+    @r("POST", r"/observations/(?P<report_id>[^/]+)/revoke")
+    def billing_revoke_observation(body, report_id, **_):
+        return b.revoke_observation(report_id, body)
+
+    @r("GET", r"/observations")
+    def billing_list_observations(body, query=None, **_):
+        return b.list_observations((query or {}).get("report_id"))
+
+    # ------------------------------------------------- 分配核对
+    @r("GET", r"/billing/allocation")
+    def billing_allocation(body, **_):
+        return b.allocation_snapshot()
+
+    @r("GET", r"/providers/(?P<provider>[^/]+)/reconciliation")
+    def billing_reconciliation(body, provider, query=None, **_):
+        raw = (query or {}).get("as_of")
+        as_of = None
+        if raw not in (None, ""):
+            try:
+                as_of = int(raw)
+            except (TypeError, ValueError):
+                raise BadRequest("as_of 必须是整数秒")
+        return b.provider_reconciliation(provider, as_of)
+
+    # ------------------------------------------------- 结算单与行回执
+    @r("POST", r"/settlements")
+    def billing_issue_statement(body, **_):
+        return b.issue_statement(body)
+
+    @r("GET", r"/settlements")
+    def billing_list_statements(body, query=None, **_):
+        return b.list_statements((query or {}).get("provider"))
+
+    @r("GET", r"/settlements/(?P<statement_id>[^/]+)")
+    def billing_get_statement(body, statement_id, **_):
+        return b.get_statement(statement_id)
+
+    @r("GET", r"/settlement-lines/(?P<line_id>[^/]+)")
+    def billing_get_line(body, line_id, **_):
+        return b.get_line(line_id)
+
+    @r("POST", r"/settlement-lines/(?P<line_id>[^/]+)/feedback")
+    def billing_feedback_line(body, line_id, **_):
+        return b.feedback_line(line_id, body)
+
     # ------------------------------------------------------------- 查询
     @r("GET", r"/state")
     def state(body, **_):
@@ -178,7 +259,17 @@ class Handler(BaseHTTPRequestHandler):
         self.wfile.write(data)
 
     def _dispatch(self, method: str) -> None:
-        path = self.path.split("?", 1)[0]
+        # BaseHTTPRequestHandler 按 latin-1 解码请求行；这里把请求目标还原为
+        # 原始 UTF-8 字节再解码，同时让百分号编码的路径/查询参数正确 unquote，
+        #  thus 中文业务编号（如服务商名）出现在路径或 query 中也能匹配。
+        try:
+            target = self.path.encode("latin-1").decode("utf-8")
+        except UnicodeEncodeError:
+            target = self.path
+        parsed_url = urllib.parse.urlsplit(target)
+        path = urllib.parse.unquote(parsed_url.path)
+        query = {k: v[-1] for k, v in
+                 urllib.parse.parse_qs(parsed_url.query).items()}
         body: dict = {}
         if method == "POST":
             length = int(self.headers.get("Content-Length") or 0)
@@ -196,7 +287,7 @@ class Handler(BaseHTTPRequestHandler):
             if not match:
                 continue
             try:
-                result = handler(body, **match.groupdict())
+                result = handler(body, query=query, **match.groupdict())
                 self._send(200, result)
             except (BadRequest, NotFound, Conflict) as exc:
                 payload = getattr(exc, "payload", None) or {
