@@ -21,6 +21,7 @@ sys.path.insert(0, os.path.dirname(os.path.abspath(__file__)))
 from db import connect, init_db
 from service import AudioService, BadRequest, Conflict, NotFound
 from billing import BillingService, init_billing_db
+from scheduling import SchedulingService, init_scheduling_db
 
 
 class App:
@@ -28,9 +29,12 @@ class App:
         self.conn = connect(db_path)
         init_db(self.conn)
         init_billing_db(self.conn)
+        init_scheduling_db(self.conn)
         self.service = AudioService(self.conn)
         # 结算与接线共用同一把 RLock：更正/出单/回执与现场写操作全局串行化
         self.billing = BillingService(self.conn, self.service.lock)
+        # 场次预约/检修/交接与接线、结算共用同一把锁，并发办理对应完整顺序
+        self.scheduling = SchedulingService(self.conn, self.service, self.service.lock)
         self.stop_event = threading.Event()
         self.worker = threading.Thread(
             target=self.service.auto_ack_loop, args=(self.stop_event,),
@@ -69,6 +73,9 @@ def build_app(db_path: str) -> App:
                 "DELETE FROM settlement_lines;DELETE FROM settlement_statements;"
                 "DELETE FROM idem_ops;DELETE FROM observation_revisions;"
                 "DELETE FROM observation_reports;DELETE FROM contracts;"
+                "DELETE FROM handovers;DELETE FROM session_sheets;"
+                "DELETE FROM session_zones;DELETE FROM sessions;"
+                "DELETE FROM relay_maintenance;DELETE FROM schedule_meta;"
                 "DELETE FROM events;DELETE FROM commands;DELETE FROM bindings;"
                 "DELETE FROM interruption_zones;DELETE FROM interruptions;"
                 "DELETE FROM xtalk_members;DELETE FROM xtalk_groups;DELETE FROM paths;"
@@ -162,6 +169,73 @@ def build_app(db_path: str) -> App:
     def mock_config(body, **_):
         return s.mock_configure(body.get("auto_ack"), body.get("delay_ms"))
 
+    # ===================================================== 场次预约 / 检修 / 交接
+    sch = app.scheduling
+
+    # 演示用虚拟时钟（偏移持久化，重启一致）；业务时间均为 UTC 整数秒
+    @r("POST", r"/admin/clock")
+    def admin_clock(body, **_):
+        return sch.set_clock(body)
+
+    @r("GET", r"/admin/clock")
+    def admin_clock_get(body, **_):
+        return sch.get_clock()
+
+    # ------------------------------------------------------------- 场次预约
+    @r("POST", r"/sessions")
+    def create_session(body, **_):
+        return sch.create_session(body)
+
+    @r("GET", r"/sessions")
+    def list_sessions(body, query=None, **_):
+        return sch.list_sessions((query or {}).get("status"))
+
+    @r("GET", r"/sessions/(?P<session_id>[^/]+)")
+    def get_session(body, session_id, **_):
+        return sch.get_session(session_id)
+
+    @r("GET", r"/sessions/(?P<session_id>[^/]+)/sheet")
+    def get_sheet(body, session_id, **_):
+        return sch.get_sheet(session_id)
+
+    @r("POST", r"/sessions/(?P<session_id>[^/]+)/publish")
+    def publish_session(body, session_id, **_):
+        return sch.publish_session(session_id)
+
+    @r("POST", r"/sessions/(?P<session_id>[^/]+)/cancel")
+    def cancel_session(body, session_id, **_):
+        return sch.cancel_session(session_id, body)
+
+    @r("POST", r"/sessions/sweep-expired")
+    def sweep_expired(body, **_):
+        return sch.sweep_expired()
+
+    @r("GET", r"/schedule/plan")
+    def current_plan(body, **_):
+        return sch.current_plan()
+
+    # ------------------------------------------------------------- 中继检修
+    @r("POST", r"/relay-maintenance")
+    def create_maintenance(body, **_):
+        return sch.create_maintenance(body)
+
+    @r("GET", r"/relay-maintenance")
+    def list_maintenance(body, query=None, **_):
+        return sch.list_maintenance((query or {}).get("status"))
+
+    @r("POST", r"/relay-maintenance/(?P<maintenance_id>[^/]+)/revoke")
+    def revoke_maintenance(body, maintenance_id, **_):
+        return sch.cancel_maintenance(maintenance_id)
+
+    # ------------------------------------------------------------- 主控交接
+    @r("POST", r"/handovers")
+    def handover(body, **_):
+        return sch.handover(body)
+
+    @r("GET", r"/handovers/(?P<request_id>[^/]+)")
+    def get_handover(body, request_id, **_):
+        return sch.get_handover(request_id)
+
     # ===================================================== 服务结算
     b = app.billing
 
@@ -235,7 +309,14 @@ def build_app(db_path: str) -> App:
     # ------------------------------------------------------------- 查询
     @r("GET", r"/state")
     def state(body, **_):
-        return s.state_snapshot()
+        snap = s.state_snapshot()
+        # 调度域表并入同一份全量快照
+        for name in ("sessions", "session_zones", "session_sheets",
+                     "relay_maintenance", "handovers", "schedule_meta"):
+            snap[name] = [dict(r) for r in app.conn.execute(
+                f"SELECT * FROM {name}").fetchall()]
+        snap["clock"] = sch.get_clock()
+        return snap
 
     @r("GET", r"/health")
     def health(body, **_):

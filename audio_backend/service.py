@@ -224,8 +224,13 @@ class AudioService:
 
     def _create_binding(self, zone_id: str, source_id: str, path_id: str,
                         kind: str, interruption_id: Optional[str],
-                        preempt_binding_id: Optional[str]) -> dict:
-        """建绑定并按顺序下发 mute(可选)+source_select 命令链。"""
+                        preempt_binding_id: Optional[str],
+                        commit: bool = True) -> dict:
+        """建绑定并按顺序下发 mute(可选)+source_select 命令链。
+
+        commit=False 时只写不提交，由调用方把多条绑定放进同一事务，
+        保证“整场绑定及设备命令一次可见”的原子交接。
+        """
         bid = _uid("bind")
         self.conn.execute(
             "INSERT INTO bindings(id,interruption_id,zone_id,source_id,path_id,kind,"
@@ -294,10 +299,12 @@ class AudioService:
         steps.append({"seq": len(steps) + 1, "command_id": cid,
                       "action": "source_select", "target": f"amp:{zone_id}",
                       "expected_source": source_id, "depends_on": prev})
-        self.conn.commit()
+        if commit:
+            self.conn.commit()
         add_event(self.conn, "binding.create",
                   f"建立 {kind} 绑定 {bid}：{source_id} -> {zone_id}（通路 {path_id}），"
-                  f"下发 {len(steps)} 条命令，等待中继/功放确认", bid)
+                  f"下发 {len(steps)} 条命令，等待中继/功放确认", bid,
+                  commit=commit)
         return {"binding_id": bid, "steps": steps}
 
     def _amp_holder(self, zone_id: str, exclude: Optional[str] = None):

@@ -14,6 +14,9 @@
 # 一键综合演示（自动起临时服务，跑完即销毁；输出全部断言结果）
 python3 -I demo.py
 
+# 场次预约 / 中继检修 / 接线单发布 / 主控交接综合示例（含中途重启）
+python3 -I scheduling_demo.py
+
 # 服务结算综合示例（观测更正转移应计、更正前结算行处理、回执/追回、重启续查、并发）
 python3 -I billing_demo.py
 
@@ -21,6 +24,7 @@ python3 -I billing_demo.py
 python3 -I app.py --host 127.0.0.1 --port 8080 --db pa.db
 # 对已运行的服务跑演示（会先清空库）
 python3 -I demo.py --url http://127.0.0.1:8080
+python3 -I scheduling_demo.py --url http://127.0.0.1:8080
 python3 -I billing_demo.py --url http://127.0.0.1:8080
 ```
 
@@ -131,6 +135,122 @@ CONFIRM_UNKNOWN ──迟到ACK──▶ PENDING/ACTIVE              （路仍�
 
 结束复位：对插播绑定发 mute/release → 查讲解员当前归属 → 重新规划 →
 可接则建 restore 绑定，退出/迁走/改语种后受阻则保持 SILENCE 并说明原因。
+
+---
+
+# 场次预约、中继检修与接线交接（开放日多展区联订）
+
+开放日的讲解/演出常要提前把多个展区一起订下。`scheduling.py` 在同一进程、
+同一 SQLite 库内新增**排程域**，复用既有 zones/relays/paths/sources/
+zone_sources/xtalk 拓扑与 `planner` 占用判定；**预约与发布阶段绝不产生设备
+命令**，只有主控在开场时段内交接成功时才经既有绑定状态机下发命令，放音仍由
+模拟回执决定。可复跑示例为 `python3 -I scheduling_demo.py`。
+
+## 时间约定与虚拟时钟
+
+- 业务时间一律为 **UTC 整数秒、半开区间 `[start_sec, end_sec)`**；
+  真实 wall-clock 仅用于审计事件与设备命令超时。
+- 为让本地示例无需真实等待，提供可持久化的虚拟时钟（偏移落在 `schedule_meta`，
+  重启后仍生效）：`POST /admin/clock {"now_sec":1250}` 或 `{"offset_sec":1150}`，
+  `GET /admin/clock` 查回。生产接入时把偏移保持为 0 即等于真实 UTC。
+
+## 领域与表（见 scheduling.py）
+
+| 表 | 含义 |
+| --- | --- |
+| `sessions` | 场次：编号、UTC 起止秒、状态 `TENTATIVE/PUBLISHED/CANCELLED/EXPIRED` |
+| `session_zones` | 每场每区一条需求（要听到的已登记音源）+ 当前拟用/冻结通路 `planned_path_id` |
+| `session_sheets` | 发布瞬间冻结的接线单（逐区通路 JSON、发布业务秒、延时之和），原样可查 |
+| `relay_maintenance` | 中继检修申报：`SCHEDULED/REVOKED`，UTC 半开时段 |
+| `handovers` | 已受理的交接请求（成功才落库；失败不留痕），冻结首次响应（绑定/命令编号） |
+| `schedule_meta` | 排程域元数据（当前仅存虚拟时钟偏移） |
+
+## 约束（同场、不同场一视同仁，按时间重叠判定）
+
+- 每场每区整个时段固定用**同一条现有可达通路**，满足音源准入与延时上限；
+- 时段重叠时同一展区不能重复预约；不同源不能同时使用同一中继或同一串音互斥组；
+  **同源可共享**中继与互斥组（扇出合法）；
+- 检修期间该中继谁都不能用；
+- 受理新预约/检修前，所有**有效预约**（TENTATIVE+PUBLISHED 且未到期）必须仍能
+  完整安排，否则整笔 409 拒绝，返回逐需求、逐候选的阻碍明细，原有数据不变；
+- 未发布场次的通路可随时重排——包括**未直接用到检修中继**、因连带约束需要换路
+  的场次；多方案时目标函数为“所有有效场次各区通路延时之和最小”，同分任选；
+- 发布即冻结该场各区通路至该场结束，后续任何重排/检修都不得改动冻结通路；
+- 未发布场次开场前可取消；过了开场时刻仍未发布的由 `/sessions/sweep-expired`
+  （列表/拟用方案查询也会顺带扫描）自动置 `EXPIRED`。
+
+排程求解器（`solve_schedule`）是当前预约/检修的纯函数：MRV 回溯 + 固定需求
+（已发布场次只能用冻结通路）优先落子 + 延时和剪枝，保证返回全局最小延时方案；
+不可行时 `_diagnose` 给出 `delay / source_not_allowed / relay_under_maintenance /
+zone_double_booked / relay_conflict / xtalk_conflict / no_path / frozen_path_gone`
+等结构化原因。
+
+## 主控交接（接线单 → 现场）
+
+- 只能对 `PUBLISHED` 场次、在其 `[start,end)` 窗口内、带 `request_id` 发起；
+- 必须使用**单上冻结通路**，按当前真实占用与设备确认状态（复用 `planner`：
+  ACTIVE/PENDING/MUTING/CONFIRM_UNKNOWN 均算不空，确认未知按不空处理）逐区判定，
+  **不抢占**已有接线；即使存在别的可行通路，冻结通路被占也整场受阻；
+- 受阻返回 409 `handover_blocked`（逐区阻碍明细），库中不留本次绑定/命令/台账，
+  场务排除障碍后可用**同一请求编号**重试；
+- 一旦受理，整场 `kind='session'` 绑定与全部设备命令在**同一事务**内一次可见；
+- 请求编号幂等：成功重送（含场次结束后）取回最初的绑定与命令编号；同号改参
+  409 `idempotency_param_mismatch`；已交接场次换号再办
+  409 `session_already_handed_over`；
+- 场次结束后的收线沿用既有 `POST /bindings/{id}/release`，回执仍走
+  `/commands/{id}/receipt` 与模拟设备开关。
+
+## HTTP 接口（JSON）
+
+```bash
+# 虚拟时钟（演示用，偏移持久化）
+POST /admin/clock   {"now_sec":1250}        # 或 {"offset_sec":1150}
+GET  /admin/clock
+
+# 场次预约（id 即场次编号；同号同内容幂等、同号异参 409）
+POST /sessions      {"id":"SESS-B","start_sec":1200,"end_sec":1300,
+                     "zones":[{"zone_id":"Z3","source_id":"S3"}],"note":""}
+GET  /sessions                       # 列表（可 ?status=TENTATIVE）
+GET  /sessions/SESS-B                # 场次详情（含发布后接线单）
+GET  /schedule/plan                  # 当前拟用通路：逐区分配/固定标记/延时和/阻碍
+POST /sessions/SESS-B/publish        # 发布并冻结接线单（重复发布幂等返回原单）
+GET  /sessions/SESS-B/sheet          # 冻结接线单原样查回
+POST /sessions/SESS-B/cancel         # 未发布且未开场可取消
+POST /sessions/sweep-expired         # 过开场未发布自动失效
+
+# 中继检修（id 即检修单号；同号同内容幂等）
+POST /relay-maintenance   {"id":"MNT-R1","relay_id":"R1",
+                           "start_sec":1230,"end_sec":1270,"note":""}
+GET  /relay-maintenance               # 可 ?status=SCHEDULED
+POST /relay-maintenance/MNT-R1/revoke # 仅尚未开始的检修可撤销
+
+# 主控交接（request_id 也接受 idempotency_key / biz_id）
+POST /handovers   {"request_id":"REQ-H-1","session_id":"SESS-H"}
+GET  /handovers/REQ-H-1              # 查回已受理交接（最初绑定/命令编号）
+```
+
+错误码与既有后端一致：400 缺字段/时间非法、404 不存在、409 业务冲突
+（`no_feasible_schedule` / `session_exists` / `maintenance_exists` /
+`session_published` / `session_already_started` / `session_not_published` /
+`outside_session_window` / `handover_blocked` /
+`idempotency_param_mismatch` / `session_already_handed_over`）。
+所有写操作与接线、结算共用同一把 `RLock`，配合 SQLite 事务串行化；
+`POST /admin/reset` 在同一把锁内连调度表一并清空。
+
+## 可复跑示例 `scheduling_demo.py`（71 项断言）
+
+```bash
+python3 -I scheduling_demo.py                 # 自动起临时服务，中途杀进程同库重启
+python3 -I scheduling_demo.py --url http://127.0.0.1:8080
+```
+
+覆盖：半开 UTC 秒与虚拟时钟、同区重复预约/异源中继与串音互斥/同源共享/
+延时超限的受理与拒绝明细、**R1 检修先被无法绕行的场次挡住、取消后引发 B/C
+两场连带调线（含未直接用 R1 的 C 换路）并取全局最小延时和**、发布冻结与
+冻结通路抗检修、取消与开场自动失效、**现场仍有占用导致整场交接推迟（不留痕、
+同号重试成功）、原子受理、成功重放取回最初编号、同号改参与换号再办拒绝、
+原接口收线**、8/6 线程并发去重与互斥、**重启后预约/检修/接线单/交接全一致**、
+与既有插播和结算入口共存。
 
 ---
 

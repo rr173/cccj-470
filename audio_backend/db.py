@@ -170,12 +170,14 @@ def now_ms() -> int:
     return int(time.time() * 1000)
 
 
-def add_event(conn: sqlite3.Connection, ev_type: str, message: str, ref: str = "") -> None:
+def add_event(conn: sqlite3.Connection, ev_type: str, message: str, ref: str = "",
+              commit: bool = True) -> None:
     conn.execute(
         "INSERT INTO events(ts,type,ref,message) VALUES(?,?,?,?)",
         (time.time(), ev_type, ref, message),
     )
-    conn.commit()
+    if commit:
+        conn.commit()
 
 
 def rows_to_dicts(rows: Iterable[sqlite3.Row]) -> list[dict[str, Any]]:
